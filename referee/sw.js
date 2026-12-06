@@ -1,4 +1,4 @@
-const CACHE='fabd-referee-20261205';
+const CACHE='fabd-referee-6b80971';
 
 self.addEventListener('install',e=>{
   e.waitUntil(caches.open(CACHE).then(c=>c.addAll([
