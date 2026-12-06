@@ -4,6 +4,17 @@ const fs = require('fs');
 const { createClient } = require('@supabase/supabase-js');
 const WebSocket = require('ws');
 const XLSX = require('xlsx');
+const {
+  isNetworkError,
+  createTimeoutFetch,
+  createSingleFlight,
+  withTimeout,
+  hasPersistedAuthSession,
+  readOfflineAuthCache,
+  writeOfflineAuthCache,
+  clearOfflineAuthCache,
+  resolveOrganizerRefreshResult,
+} = require('./network-resilience');
 
 // === SUPABASE ===
 // Anon key: publica por design (RLS protege). Embutida no .exe.
@@ -59,6 +70,11 @@ const HAS_SERVICE_ROLE = !!SUPABASE_SERVICE_ROLE_KEY;
 // === SESSION STORAGE ===
 // Persiste sessao Supabase em arquivo (Node nao tem localStorage)
 const SESSION_FILE = path.join(app.getPath('userData'), 'auth-session.json');
+const AUTH_CACHE_FILE = path.join(app.getPath('userData'), 'auth-cache.json');
+const SUPABASE_TIMEOUT_MS = 8000;
+const UPDATE_CHECK_TIMEOUT_MS = 5000;
+const timedSupabaseFetch = createTimeoutFetch(globalThis.fetch.bind(globalThis), SUPABASE_TIMEOUT_MS, { treatServerErrorsAsNetwork: true });
+const timedUpdateFetch = createTimeoutFetch(globalThis.fetch.bind(globalThis), UPDATE_CHECK_TIMEOUT_MS);
 const fileStorage = {
   getItem(key) {
     try {
@@ -89,7 +105,8 @@ const DB_SCHEMA = IS_BETA_CHANNEL ? 'staging' : 'public';
 // Cliente principal: prioridade service_role (legacy/emergencia) -> sessao autenticada (login OTP) -> anon
 const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON_KEY, {
   db: { schema: DB_SCHEMA },
-  realtime: { timeout: 30000, transport: WebSocket },
+  global: { fetch: timedSupabaseFetch },
+  realtime: { timeout: 15000, transport: WebSocket },
   auth: HAS_SERVICE_ROLE
     ? { persistSession: false, autoRefreshToken: false }
     : { storage: fileStorage, persistSession: true, autoRefreshToken: true, detectSessionInUrl: false }
@@ -259,10 +276,19 @@ function createWindow() {
 }
 
 app.whenReady().then(async () => {
-  // Restaurar sessao ANTES de criar window para evitar race condition
-  await restoreAuthSession();
+  const hydratedFromCache = hydrateOfflineAuthCache();
   setupAuthListener(); // v3.97: captura TOKEN_REFRESHED e SIGNED_OUT
-  createWindow();
+  if (hydratedFromCache) {
+    // Sessao + organizador ja validos em cache: abre a janela na hora (mesmo offline)
+    // e revalida em segundo plano sem travar o startup.
+    createWindow();
+    restoreAuthSession().catch(e => log('WARN', 'restoreAuthSession (bg):', e.message));
+  } else {
+    // Sem cache local ainda: espera no max 3s pela rede antes de abrir a janela,
+    // evitando travamento indefinido quando a internet esta pendurada.
+    await withTimeout(restoreAuthSession(), 3000, null);
+    createWindow();
+  }
   // Log bootstrap apos window criada
   log('INFO', 'App iniciado');
   // Auto-updater: check pos-startup, prompt via renderer.
@@ -421,7 +447,7 @@ ipcMain.handle('app:checkUpdate', async () => {
     if (IS_BETA_CHANNEL) {
       // Canal beta: pega a pre-release mais nova (releases/latest ignora pre-releases,
       // entao o app de producao nunca ve as betas — e o beta nunca oferece stable).
-      const resp = await fetch('https://api.github.com/repos/weslleybertoldo/FABD-Tournament-Planner/releases?per_page=20');
+      const resp = await timedUpdateFetch('https://api.github.com/repos/weslleybertoldo/FABD-Tournament-Planner/releases?per_page=20');
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
       const list = await resp.json();
       const beta = (list || []).find(r => r.prerelease);
@@ -430,7 +456,7 @@ ipcMain.handle('app:checkUpdate', async () => {
       beta.up_to_date = beta.tag_name === 'v' + app.getVersion();
       return beta;
     }
-    const resp = await fetch('https://api.github.com/repos/weslleybertoldo/FABD-Tournament-Planner/releases/latest');
+    const resp = await timedUpdateFetch('https://api.github.com/repos/weslleybertoldo/FABD-Tournament-Planner/releases/latest');
     if (!resp.ok) throw new Error('HTTP ' + resp.status);
     const data = await resp.json();
     return data;
@@ -451,8 +477,8 @@ ipcMain.handle('db:closeTournament', async () => {
     const resolvers = pendingResolvers; pendingResolvers = [];
     resolvers.forEach(r => r({ ok: false, error: 'torneio fechado' }));
   }
-  if (upsertInFlight) { try { await upsertInFlight; } catch (_e) { /* o delete abaixo resolve */ } }
-  try {
+  const cleanupOnline = async () => {
+    if (upsertInFlight) { try { await upsertInFlight; } catch (_e) { /* o delete abaixo resolve */ } }
     if (tid) {
       // Limpar torneio atual
       await supabase.from('live_scores').delete().eq('tournament_id', tid);
@@ -468,6 +494,10 @@ ipcMain.handle('db:closeTournament', async () => {
       await supabase.from('live_matches').delete().neq('id', '0');
       log('INFO', 'Supabase: limpeza completa (sem torneios ativos)');
     }
+  };
+  try {
+    const res = await withTimeout(cleanupOnline().then(() => 'ok'), SUPABASE_TIMEOUT_MS, 'timeout');
+    if (res === 'timeout') log('WARN', 'Erro cleanup Supabase: timeout (offline)');
   } catch (e) { log('ERROR', 'Erro cleanup Supabase:', e.message); }
   db.tournament = null;
   saveDatabase(db);
@@ -965,10 +995,7 @@ function stableMatchId(tournamentId, matchData) {
 
 // Detecta se erro do Supabase é temporario (rede/timeout) — vale retry
 function _isTransientError(err) {
-  if (!err) return false;
-  const msg = String(err.message || err).toLowerCase();
-  return msg.includes('fetch') || msg.includes('network') || msg.includes('timeout')
-    || msg.includes('econnreset') || msg.includes('etimedout') || msg.includes('socket');
+  return isNetworkError(err);
 }
 
 // Retorna 'ok' | 'network' | 'permanent' — caller usa pra mostrar mensagem certa
@@ -1019,34 +1046,43 @@ ipcMain.handle('supabase:finalizeMatch', async (_, tournamentId, matchData, scor
     const id = stableMatchId(tournamentId, matchData);
     log('INFO', 'Finalizing match (planner):', id);
 
-    // 1. UPSERT live_scores com winner + final_score (mesmo shape que o Referee usa)
-    const scoreRow = {
-      match_id: id,
-      tournament_id: tournamentId,
-      federation_id: currentFederation.id,
-      current_set: scoreData?.current_set ?? 1,
-      score_p1: scoreData?.score_p1 ?? 0,
-      score_p2: scoreData?.score_p2 ?? 0,
-      sets_p1: scoreData?.sets_p1 || [],
-      sets_p2: scoreData?.sets_p2 || [],
-      sets_won_p1: scoreData?.sets_won_p1 ?? 0,
-      sets_won_p2: scoreData?.sets_won_p2 ?? 0,
-      winner: scoreData?.winner ?? null,
-      final_score: scoreData?.final_score || '',
-      umpire_name: matchData.umpire || '',
-      updated_at: new Date().toISOString(),
-    };
-    const { error: scoreErr } = await supabase.from('live_scores').upsert(scoreRow, { onConflict: 'match_id' });
-    if (scoreErr) log('ERROR', 'finalizeMatch live_scores:', scoreErr.message);
-
-    // 2. UPDATE live_matches.status='Finalizada' (só se já existe — WO/DSQ podem
-    //    finalizar um match que nunca foi pra quadra; nesse caso não criamos registro)
-    const { data: existing } = await supabase.from('live_matches').select('id').eq('id', id).maybeSingle();
+    // 1. Confere se o jogo existe em live_matches (WO/DSQ podem finalizar jogo que nunca foi pra quadra)
+    const { data: existing, error: selErr } = await supabase.from('live_matches').select('id').eq('id', id).maybeSingle();
+    if (selErr) {
+      log('ERROR', 'finalizeMatch select live_matches:', selErr.message);
+      if (isNetworkError(selErr)) return false;
+    }
     if (existing) {
+      // 2. UPSERT live_scores com winner + final_score (mesmo shape que o Referee usa)
+      const scoreRow = {
+        match_id: id,
+        tournament_id: tournamentId,
+        federation_id: currentFederation.id,
+        current_set: scoreData?.current_set ?? 1,
+        score_p1: scoreData?.score_p1 ?? 0,
+        score_p2: scoreData?.score_p2 ?? 0,
+        sets_p1: scoreData?.sets_p1 || [],
+        sets_p2: scoreData?.sets_p2 || [],
+        sets_won_p1: scoreData?.sets_won_p1 ?? 0,
+        sets_won_p2: scoreData?.sets_won_p2 ?? 0,
+        winner: scoreData?.winner ?? null,
+        final_score: scoreData?.final_score || '',
+        umpire_name: matchData.umpire || '',
+        updated_at: new Date().toISOString(),
+      };
+      const { error: scoreErr } = await supabase.from('live_scores').upsert(scoreRow, { onConflict: 'match_id' });
+      if (scoreErr) {
+        log('ERROR', 'finalizeMatch live_scores:', scoreErr.message);
+        if (isNetworkError(scoreErr)) return false;
+      }
+      // 3. UPDATE live_matches.status='Finalizada'
       const { error: matchErr } = await supabase.from('live_matches')
         .update({ status: 'Finalizada', umpire: matchData.umpire || '', updated_at: new Date().toISOString() })
         .eq('id', id);
-      if (matchErr) log('ERROR', 'finalizeMatch live_matches:', matchErr.message);
+      if (matchErr) {
+        log('ERROR', 'finalizeMatch live_matches:', matchErr.message);
+        if (isNetworkError(matchErr)) return false;
+      }
     } else {
       log('INFO', 'finalizeMatch: live_matches inexistente, skip (jogo não passou por quadra)');
     }
@@ -1101,7 +1137,7 @@ ipcMain.handle('supabase:registerEmQuadra', async (_, tournamentId, ids) => {
   }
   if (!reconcileInterval) {
     log('INFO', 'Reconcile iniciado (interval 30s)');
-    reconcileInterval = setInterval(async () => {
+    const runReconcile = createSingleFlight(async () => {
       if (!_emQuadraIds.size || !_reconcileTournamentId) return;
       try {
         const ids = [..._emQuadraIds];
@@ -1137,50 +1173,117 @@ ipcMain.handle('supabase:registerEmQuadra', async (_, tournamentId, ids) => {
           }
         }
       } catch (e) { log('WARN', 'Reconcile erro:', e.message); }
-    }, 30000);
+    });
+    reconcileInterval = setInterval(runReconcile, 30000);
   }
   return true;
 });
 
 // === AUTH IPC ===
-async function refreshOrganizerStatus() {
+function hydrateOfflineAuthCache() {
   if (HAS_SERVICE_ROLE) {
     currentOrganizer = { email: 'admin@local', name: 'Admin (service_role)', role: 'super_admin', active: true, federation_id: null };
-    currentFederation = await getDefaultFederation();
+    const cached = readOfflineAuthCache(AUTH_CACHE_FILE);
+    if (cached?.federation?.id) currentFederation = cached.federation;
+    return true;
+  }
+  if (!hasPersistedAuthSession(SESSION_FILE)) return false;
+  const cached = readOfflineAuthCache(AUTH_CACHE_FILE);
+  if (!cached) return false;
+  currentAuthUser = cached.user;
+  currentOrganizer = cached.organizer;
+  currentFederation = cached.federation;
+  log('INFO', 'Sessao restaurada do cache offline:', cached.user.email, '| federacao:', cached.federation.slug || 'NENHUMA');
+  return true;
+}
+
+async function refreshOrganizerStatus() {
+  const cached = (currentOrganizer && currentFederation)
+    ? { user: currentAuthUser, organizer: currentOrganizer, federation: currentFederation }
+    : readOfflineAuthCache(AUTH_CACHE_FILE);
+
+  if (HAS_SERVICE_ROLE) {
+    currentOrganizer = { email: 'admin@local', name: 'Admin (service_role)', role: 'super_admin', active: true, federation_id: null };
+    const fed = await getDefaultFederation();
+    currentFederation = fed || cached?.federation || null;
+    if (currentFederation) {
+      writeOfflineAuthCache(AUTH_CACHE_FILE, {
+        user: { id: 'admin-local', email: 'admin@local' },
+        organizer: currentOrganizer,
+        federation: currentFederation,
+      });
+    }
     return currentOrganizer;
   }
   if (!currentAuthUser?.email) { currentOrganizer = null; currentFederation = null; return null; }
+  const hadAuthBefore = Boolean(currentOrganizer && currentFederation);
   try {
     const { data, error } = await supabase.from('organizers')
       .select('email,name,role,active,federation_id')
       .eq('email', currentAuthUser.email.toLowerCase())
       .maybeSingle();
-    if (error) { log('ERROR', 'organizers lookup:', error.message); currentOrganizer = null; currentFederation = null; return null; }
-    if (!data || !data.active) { currentOrganizer = null; currentFederation = null; return null; }
+
+    const resolution = resolveOrganizerRefreshResult({ cached, queryData: data, queryError: error });
+    if (resolution.status === 'network-error' || resolution.status === 'query-error') {
+      log('WARN', 'organizers lookup offline/erro:', error?.message || resolution.status, '— mantendo cache:', resolution.keepCache);
+      currentOrganizer = resolution.organizer;
+      currentFederation = resolution.federation;
+      return currentOrganizer;
+    }
+    if (resolution.status === 'unauthorized') {
+      clearOfflineAuthCache(AUTH_CACHE_FILE);
+      currentOrganizer = null;
+      currentFederation = null;
+      if (hadAuthBefore && mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('auth:signed-out');
+      }
+      return null;
+    }
+
     currentOrganizer = data;
     // Resolver federacao efetiva: super_admin usa FABD como default; demais usam a propria
+    let resolvedFed = null;
     if (data.role === 'super_admin') {
-      currentFederation = await getDefaultFederation();
+      resolvedFed = await getDefaultFederation();
     } else if (data.federation_id) {
       const { data: fed } = await supabase.from('federations').select('id,slug,name,short_name,logo_url,primary_color').eq('id', data.federation_id).maybeSingle();
-      currentFederation = fed || null;
+      resolvedFed = fed || null;
+    }
+    currentFederation = resolvedFed || cached?.federation || null;
+    if (currentOrganizer && currentFederation) {
+      writeOfflineAuthCache(AUTH_CACHE_FILE, {
+        user: currentAuthUser,
+        organizer: currentOrganizer,
+        federation: currentFederation,
+      });
     }
     log('INFO', 'Organizador autenticado:', data.email, '| federacao:', currentFederation?.slug || 'NENHUMA');
     // Atualiza last_login_at (best-effort)
     supabase.from('organizers').update({ last_login_at: new Date().toISOString() }).eq('email', currentAuthUser.email.toLowerCase()).then(() => {}, () => {});
     return data;
-  } catch (e) { log('ERROR', 'refreshOrganizerStatus:', e.message); currentOrganizer = null; currentFederation = null; return null; }
+  } catch (e) {
+    const resolution = resolveOrganizerRefreshResult({ cached, thrownError: e });
+    log('WARN', 'refreshOrganizerStatus erro:', e.message, '— mantendo cache:', resolution.keepCache);
+    currentOrganizer = resolution.organizer;
+    currentFederation = resolution.federation;
+    return currentOrganizer;
+  }
 }
 
 // Boot: tenta restaurar sessao persistida
 async function restoreAuthSession() {
-  if (HAS_SERVICE_ROLE) return; // admin nao precisa
+  if (HAS_SERVICE_ROLE) {
+    await refreshOrganizerStatus();
+    return;
+  }
   try {
     const { data: { session } } = await supabase.auth.getSession();
     if (session?.user) {
       currentAuthUser = { id: session.user.id, email: session.user.email };
       await refreshOrganizerStatus();
       log('INFO', 'Sessao restaurada:', session.user.email, 'organizador:', !!currentOrganizer);
+    } else if (currentOrganizer && currentFederation) {
+      log('INFO', 'Sem internet para renovar sessao no boot — mantendo cache offline:', currentAuthUser?.email);
     }
   } catch (e) { log('ERROR', 'restoreAuthSession:', e.message); }
 }
@@ -1194,13 +1297,16 @@ function setupAuthListener() {
   if (HAS_SERVICE_ROLE) return;
   supabase.auth.onAuthStateChange(async (event, session) => {
     log('INFO', 'auth event:', event, '| user:', session?.user?.email || '(none)');
-    if (event === 'TOKEN_REFRESHED' && session?.user) {
+    if ((event === 'TOKEN_REFRESHED' || event === 'SIGNED_IN') && session?.user) {
       currentAuthUser = { id: session.user.id, email: session.user.email };
-      // currentOrganizer/Federation continuam validos (mesmo user)
+      if (!currentOrganizer || !currentFederation) {
+        await refreshOrganizerStatus();
+      }
     } else if (event === 'USER_UPDATED' && session?.user) {
       currentAuthUser = { id: session.user.id, email: session.user.email };
       await refreshOrganizerStatus();
     } else if (event === 'SIGNED_OUT') {
+      clearOfflineAuthCache(AUTH_CACHE_FILE);
       currentAuthUser = null;
       currentOrganizer = null;
       currentFederation = null;
@@ -1257,8 +1363,10 @@ ipcMain.handle('auth:verifyOtp', async (_, email, token) => {
 
 ipcMain.handle('auth:signOut', async () => {
   try { await supabase.auth.signOut(); } catch (e) {}
+  clearOfflineAuthCache(AUTH_CACHE_FILE);
   currentAuthUser = null;
   currentOrganizer = null;
+  currentFederation = null;
   return { ok: true };
 });
 
@@ -1481,7 +1589,7 @@ ipcMain.handle('organizers:remove', async (_, email) => {
 // (live-recovery.js). Substitui o supabase:cleanup, que apagava tudo isso
 // quando o local nao tinha jogo em quadra. 3 tentativas: internet de ginasio cai.
 ipcMain.handle('supabase:getLiveState', async (_, tournamentId) => {
-  const delays = [0, 2000, 5000];
+  const delays = [0, 1500];
   let lastErr = null;
   for (const delay of delays) {
     if (delay) await new Promise(r => setTimeout(r, delay));
@@ -1572,10 +1680,10 @@ ipcMain.handle('supabase:subscribe', async (_, tournamentId) => {
           if (pollingInterval) { clearInterval(pollingInterval); pollingInterval = null; log('INFO', 'Polling parado (Realtime ativo)'); }
         }
         if (status === 'TIMED_OUT' || status === 'CHANNEL_ERROR') {
-          // Fallback: usar polling a cada 3 segundos
+          // Fallback: usar polling a cada 3 segundos (sem empilhar requisicoes)
           if (!pollingInterval) {
             log('INFO', 'Realtime indisponivel, usando polling (3s)');
-            pollingInterval = setInterval(async () => {
+            const runPoll = createSingleFlight(async () => {
               try {
                 const { data } = await supabase.from('live_scores').select('*').eq('tournament_id', tournamentId);
                 if (data) {
@@ -1591,7 +1699,8 @@ ipcMain.handle('supabase:subscribe', async (_, tournamentId) => {
                   });
                 }
               } catch(e) { /* silencioso */ }
-            }, 3000);
+            });
+            pollingInterval = setInterval(runPoll, 3000);
           }
           // Tentar reconectar realtime a cada 30s
           if (!realtimeRetryInterval) {

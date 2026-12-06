@@ -57,12 +57,62 @@ document.addEventListener('DOMContentLoaded', async () => {
 // === AUTH (login OTP por email) ===
 let _authState = { email: '' };
 
+// Fila local de operacoes online por jogo + reenvio de finalizacoes offline
+const _cloudSyncQueue = typeof createCloudSyncQueue === 'function' ? createCloudSyncQueue() : null;
+
+function _syncFinalizeMatchInBackground(tournamentId, matchSnapshot, scoreData) {
+  if (!tournamentId || !matchSnapshot || !window.api?.supabaseFinalizeMatch) return;
+  const key = _stableMatchId(tournamentId, matchSnapshot);
+  const payload = { tournamentId, match: matchSnapshot, scoreData };
+  const run = async () => {
+    try {
+      const ok = await window.api.supabaseFinalizeMatch(tournamentId, matchSnapshot, scoreData);
+      if (ok) {
+        _cloudSyncQueue?.clearPendingFinalize(key);
+      } else {
+        _cloudSyncQueue?.markPendingFinalize(key, payload);
+      }
+    } catch (e) {
+      console.warn('finalizeMatch (bg):', e);
+      _cloudSyncQueue?.markPendingFinalize(key, payload);
+    }
+  };
+  if (_cloudSyncQueue) _cloudSyncQueue.enqueueMatchOp(key, run);
+  else run();
+}
+
+async function _drainPendingCloudOps() {
+  if (!_cloudSyncQueue || !_cloudSyncQueue.pendingCount() || !window.api?.supabaseFinalizeMatch) return;
+  const res = await _cloudSyncQueue.drainPendingFinalizes(async (p) => {
+    return await window.api.supabaseFinalizeMatch(p.tournamentId, p.match, p.scoreData);
+  });
+  if (res.sent > 0) {
+    console.log('[offline-sync] reenviou', res.sent, 'finalizacao(oes) pendente(s)');
+    if (tournament) {
+      prepareRankingsForSync();
+      window.api.supabaseUpsertTournament(tournament.id, tournament.name, tournament);
+    }
+  }
+}
+
+if (window.api?.onSupabaseSyncStatus) {
+  window.api.onSupabaseSyncStatus((st) => {
+    if (st?.state === 'ok') _drainPendingCloudOps();
+  });
+}
+if (typeof window !== 'undefined' && !window.__fabdOfflineRetryTicker) {
+  window.__fabdOfflineRetryTicker = setInterval(() => {
+    if (_cloudSyncQueue?.pendingCount()) _drainPendingCloudOps();
+  }, 30000);
+}
+
 // v3.97: registra listener pra logout vindo do main process (refresh falhou,
 // user forcou logout em outra janela, etc.). Mostra alerta antes que queries
 // silently falhem por sessao expirada.
 if (window.api?.onAuthSignedOut) {
-  window.api.onAuthSignedOut(() => {
+  window.api.onAuthSignedOut(async () => {
     window.__fabdStats.authSignedOut++;
+    try { if (tournament) await window.api.saveTournament(tournament); } catch (_e) {}
     showToast('Sessao expirada — faca login novamente', 'error');
     setTimeout(() => location.reload(), 1500);
   });
@@ -494,30 +544,34 @@ async function loadData(autoLoad=false) {
         }
       });
 
-      // Fechar o app nao encerra o evento (so o botao "Fechar Torneio"): ao abrir
-      // o torneio ("Abrir Backup"), traz de volta o que esta com os arbitros —
-      // nada e apagado (live-recovery.js).
-      try { await recoverLiveFromReferees(); } catch(e) { console.warn('Recuperar jogos dos arbitros:', e); }
-
-      // Vencedores ja avancados na chave e na lista ANTES do envio abaixo: sem
-      // isso o site recebia a 2a fase atrasada ate alguem abrir a aba Partidas
-      // (18/10/2026)
+      // Vencedores ja avancados na chave e na lista imediatamente (sem esperar rede)
       repropagateAllResults();
 
-      // Sincronizar dados com Supabase (sem ativar Realtime ainda)
-      try {
-        prepareRankingsForSync();window.api.supabaseUpsertTournament(tournament.id, tournament.name, tournament);
-        window.api.onScoreUpdate(handleRealtimeScoreUpdate);
-        // Ativar Realtime somente se ja tem jogos em quadra
-        const hasEmQuadra = (tournament.matches||[]).some(m => m.status === 'Em Quadra');
-        if (hasEmQuadra) {
-          await window.api.supabaseSubscribe(tournament.id);
-          // Reconcile (30s) dos jogos em quadra desde a abertura — antes so
-          // comecava no proximo jogo posto em quadra
-          _registerEmQuadraIds();
-          console.log('Realtime ativado (jogos em quadra detectados)');
-        }
-      } catch(e) { console.warn('Supabase connect:', e); }
+      // Conectar nuvem e recuperar jogos dos arbitros em segundo plano:
+      // abrir o backup nunca trava a tela se a internet do ginasio estiver fora.
+      const loadedTid = tournament.id;
+      window.api.onScoreUpdate(handleRealtimeScoreUpdate);
+      _registerEmQuadraIds();
+      (async () => {
+        try {
+          await recoverLiveFromReferees();
+        } catch (e) { console.warn('Recuperar jogos dos arbitros:', e); }
+        if (!tournament || tournament.id !== loadedTid) return;
+        try {
+          repropagateAllResults();
+          prepareRankingsForSync();
+          window.api.supabaseUpsertTournament(tournament.id, tournament.name, tournament);
+          const hasEmQuadra = (tournament.matches || []).some(m => m.status === 'Em Quadra');
+          if (hasEmQuadra) {
+            await window.api.supabaseSubscribe(tournament.id);
+            _registerEmQuadraIds();
+            console.log('Realtime ativado (jogos em quadra detectados)');
+          }
+          scheduleRender('courts', renderCourtsPanel);
+          scheduleRender('matches', renderMatches);
+          updateOverview();
+        } catch (e) { console.warn('Supabase connect:', e); }
+      })();
     }
   } catch(e) { console.error('Erro:', e); }
   // Versão no rodapé (dinâmica)
@@ -2690,46 +2744,57 @@ async function assignCourt(idx, value) {
   if(value&&m.status==='Pendente'){m.status='Em Quadra';if(!m.startedAt)m.startedAt=new Date().toISOString();}
   if(!value&&m.status==='Em Quadra'){m.status='Pendente';m.startedAt=undefined;}
   await window.api.saveTournament(tournament);
-  // Sincronizar com Supabase
-  try{
-    if(value&&m.status==='Em Quadra'){
-      // Ativar Realtime ao colocar primeiro jogo em quadra
-      const emQuadraCount = tournament.matches.filter(x => x.status === 'Em Quadra').length;
-      if (emQuadraCount === 1) {
-        // Garante o listener mesmo quando o torneio foi criado/ativado DEPOIS do
-        // startup — sem isso o main recebe os updates do referee e o renderer
-        // nunca aplica (placar/arbitro/finalizacao ficavam presos). Idempotente:
-        // o preload faz removeAllListeners antes de registrar.
-        window.api.onScoreUpdate(handleRealtimeScoreUpdate);
-        await window.api.supabaseSubscribe(tournament.id);
-        console.log('Realtime ativado (primeiro jogo em quadra)');
-      }
-      prepareRankingsForSync();window.api.supabaseUpsertTournament(tournament.id,tournament.name,tournament);
-      const r=await window.api.supabaseUpsertMatch(tournament.id,m);
-      // r === 'ok' | 'network' | 'permanent' (v4.0)
-      if(r==='ok')window.__fabdStats.upsertMatchOk++;
-      else if(r==='network'){window.__fabdStats.upsertMatchNetwork++;showToast('Verifique sua conexão com a internet. O jogo será sincronizado automaticamente quando voltar.','warning');}
-      else {window.__fabdStats.upsertMatchPermanent++;showToast('Erro de sincronização. Verifique sua sessão (faça login novamente se necessário).','error');}
-    }
-    else if(!value){
-      const r = await window.api.supabaseRemoveFromCourt(tournament.id,m);
-      if (r==='ok') window.__fabdStats.removeFromCourtOk++;
-      else { window.__fabdStats.removeFromCourtFail++;
-        if (r==='network') showToast('Verifique sua conexão com a internet. A remoção será sincronizada automaticamente.','warning');
-        else showToast('Erro ao remover da quadra. Verifique sua sessão.','error');
-      }
-      prepareRankingsForSync();
-      window.api.supabaseUpsertTournament(tournament.id,tournament.name,tournament);
-      // Desativar Realtime se nao tem mais jogos em quadra
-      const emQuadraCount = tournament.matches.filter(x => x.status === 'Em Quadra').length;
-      if (emQuadraCount === 0) {
-        window.api.supabaseUnsubscribe();
-        console.log('Realtime desativado (nenhum jogo em quadra)');
-      }
-    }
-  }catch(e){console.warn('Supabase sync:',e);showToast('Aviso: sincronizacao online falhou','warning');}
+  // Atualiza a tela IMEDIATAMENTE (local-first: sem internet nunca congela a UI)
   _registerEmQuadraIds(); // v3.97: notifica main pra reconciliacao
-  renderCourtsPanel();renderMatches();
+  renderCourtsPanel(); renderMatches();
+
+  // Sincronizar com Supabase em segundo plano, preservando ordem por jogo
+  const tid = tournament.id;
+  const matchSnap = { ...m };
+  const matchKey = _stableMatchId(tid, matchSnap);
+  const emQuadraCount = tournament.matches.filter(x => x.status === 'Em Quadra').length;
+  const syncTask = async () => {
+    try {
+      if (value && matchSnap.status === 'Em Quadra') {
+        if (emQuadraCount === 1) {
+          window.api.onScoreUpdate(handleRealtimeScoreUpdate);
+          await window.api.supabaseSubscribe(tid);
+          console.log('Realtime ativado (primeiro jogo em quadra)');
+        }
+        if (tournament && tournament.id === tid) {
+          prepareRankingsForSync();
+          window.api.supabaseUpsertTournament(tid, tournament.name, tournament);
+        }
+        const r = await window.api.supabaseUpsertMatch(tid, matchSnap);
+        // r === 'ok' | 'network' | 'permanent' (v4.0)
+        if (r === 'ok') window.__fabdStats.upsertMatchOk++;
+        else if (r === 'network') { window.__fabdStats.upsertMatchNetwork++; showToast('Sem internet: jogo salvo localmente em quadra. Sincroniza quando voltar.', 'warning'); }
+        else { window.__fabdStats.upsertMatchPermanent++; showToast('Erro de sincronização. Verifique sua sessão (faça login novamente se necessário).', 'error'); }
+      } else if (!value) {
+        const r = await window.api.supabaseRemoveFromCourt(tid, matchSnap);
+        if (r === 'ok') window.__fabdStats.removeFromCourtOk++;
+        else {
+          window.__fabdStats.removeFromCourtFail++;
+          if (r === 'network') showToast('Sem internet: remoção salva localmente. Sincroniza quando voltar.', 'warning');
+          else showToast('Erro ao remover da quadra. Verifique sua sessão.', 'error');
+        }
+        if (tournament && tournament.id === tid) {
+          prepareRankingsForSync();
+          window.api.supabaseUpsertTournament(tid, tournament.name, tournament);
+        }
+        const stillLive = (tournament?.matches || []).some(x => x.status === 'Em Quadra');
+        if (!stillLive) {
+          window.api.supabaseUnsubscribe();
+          console.log('Realtime desativado (nenhum jogo em quadra)');
+        }
+      }
+    } catch (e) {
+      console.warn('Supabase sync:', e);
+      showToast('Sem internet: alteração salva localmente.', 'warning');
+    }
+  };
+  if (_cloudSyncQueue) _cloudSyncQueue.enqueueMatchOp(matchKey, syncTask);
+  else syncTask();
 }
 
 async function updateMatchField(idx, field, value) {
@@ -2859,23 +2924,21 @@ async function saveScore() {
     delete m.porDesq;
     propagateResultToDraws(m);
     if(status==='Desqualificacao')applyDisqualificationElsewhere(m);
-    await window.api.saveTournament(tournament);prepareRankingsForSync();window.api.supabaseUpsertTournament(tournament.id,tournament.name,tournament);
-    // Sincroniza Supabase: live_matches.status='Finalizada' + live_scores (o
-    // final_score leva a situacao, igual ao arbitro) — site Ao Vivo e Referee param de mostrar
-    try {
-      const closed=([a,b])=>{const hi=Math.max(a,b),lo=Math.min(a,b);return (hi>=pts&&hi-lo>=2)||hi===maxP;};
-      const last=sets[sets.length-1]||[0,0];
-      await window.api.supabaseFinalizeMatch(tournament.id,m,{
-        winner:m.winner,final_score:resultText(m),umpire_name:m.umpire||'',
-        current_set:sets.length||1,score_p1:last[0],score_p2:last[1],
-        sets_p1:sets.map(x=>x[0]),sets_p2:sets.map(x=>x[1]),
-        sets_won_p1:sets.filter(x=>closed(x)&&x[0]>x[1]).length,sets_won_p2:sets.filter(x=>closed(x)&&x[1]>x[0]).length,
-      });
-    } catch(e) { console.warn('finalizeMatch:',e); }
-    // Desativar Realtime se nao tem mais jogos em quadra
+    await window.api.saveTournament(tournament);
+    // Fecha o modal e atualiza a tela NA HORA (sem internet nunca congela o modal)
     _registerEmQuadraIds(); // v3.97
     if(!(tournament.matches||[]).some(x=>x.status==='Em Quadra')){window.api.supabaseUnsubscribe();console.log('Realtime desativado (nenhum jogo em quadra)');}
     closeModal('modal-score');renderMatches();showToast(status==='Finalizada'?'Placar salvo!':`Resultado registrado: ${resultText(m)}`);
+    // Sincroniza Supabase em segundo plano (com fila de reenvio se estiver offline)
+    prepareRankingsForSync();window.api.supabaseUpsertTournament(tournament.id,tournament.name,tournament);
+    const closed=([a,b])=>{const hi=Math.max(a,b),lo=Math.min(a,b);return (hi>=pts&&hi-lo>=2)||hi===maxP;};
+    const last=sets[sets.length-1]||[0,0];
+    _syncFinalizeMatchInBackground(tournament.id,{...m},{
+      winner:m.winner,final_score:resultText(m),umpire_name:m.umpire||'',
+      current_set:sets.length||1,score_p1:last[0],score_p2:last[1],
+      sets_p1:sets.map(x=>x[0]),sets_p2:sets.map(x=>x[1]),
+      sets_won_p1:sets.filter(x=>closed(x)&&x[0]>x[1]).length,sets_won_p2:sets.filter(x=>closed(x)&&x[1]>x[0]).length,
+    });
   }catch(e){console.error(e);showToast('Erro: '+e.message,'error');}
 }
 
@@ -2933,17 +2996,17 @@ async function saveEditFinished(){
     m.court=document.getElementById('edit-court').value;
     m.umpire=document.getElementById('edit-umpire').value;
     if(!special)propagateResultToDraws(m);
-    await window.api.saveTournament(tournament);prepareRankingsForSync();window.api.supabaseUpsertTournament(tournament.id,tournament.name,tournament);
-    // Placar corrigido tambem no site Ao Vivo
-    if(!special){
-      try{
-        const setsP1=[],setsP2=[];let setsWonP1=0,setsWonP2=0;
-        for(const sc of scores){const [a,b]=sc.split('-').map(n=>parseInt(n));setsP1.push(a);setsP2.push(b);if(a>b)setsWonP1++;else if(b>a)setsWonP2++;}
-        const last=scores[scores.length-1].split('-').map(n=>parseInt(n));
-        await window.api.supabaseFinalizeMatch(tournament.id,m,{winner:m.winner,final_score:resultText(m),umpire_name:m.umpire||'',current_set:scores.length,score_p1:last[0]||0,score_p2:last[1]||0,sets_p1:setsP1,sets_p2:setsP2,sets_won_p1:setsWonP1,sets_won_p2:setsWonP2});
-      }catch(e){console.warn('finalizeMatch (edicao):',e);}
-    }
+    await window.api.saveTournament(tournament);
+    // Fecha o modal e atualiza a tela NA HORA
     closeModal('modal-edit-finished');renderFinishedMatches();renderMatches();showToast('Jogo atualizado');
+    prepareRankingsForSync();window.api.supabaseUpsertTournament(tournament.id,tournament.name,tournament);
+    // Placar corrigido tambem no site Ao Vivo (em segundo plano, com fila offline)
+    if(!special){
+      const setsP1=[],setsP2=[];let setsWonP1=0,setsWonP2=0;
+      for(const sc of scores){const [a,b]=sc.split('-').map(n=>parseInt(n));setsP1.push(a);setsP2.push(b);if(a>b)setsWonP1++;else if(b>a)setsWonP2++;}
+      const last=scores[scores.length-1].split('-').map(n=>parseInt(n));
+      _syncFinalizeMatchInBackground(tournament.id,{...m},{winner:m.winner,final_score:resultText(m),umpire_name:m.umpire||'',current_set:scores.length,score_p1:last[0]||0,score_p2:last[1]||0,sets_p1:setsP1,sets_p2:setsP2,sets_won_p1:setsWonP1,sets_won_p2:setsWonP2});
+    }
   }catch(e){console.error(e);showToast('Erro: '+e.message,'error');}
 }
 
@@ -3026,8 +3089,19 @@ async function resetMatch(idx){
   // Renderizar primeiro (UI responsiva), salvar depois
   renderMatches();renderFinishedMatches();showToast('Jogo resetado');
   await window.api.saveTournament(tournament);
-  try{await window.api.supabaseRemoveFromCourt(tournament.id,m);}catch(e){console.warn('Supabase cleanup:',e);}
-  prepareRankingsForSync();window.api.supabaseUpsertTournament(tournament.id,tournament.name,tournament);
+  const tid = tournament.id;
+  const matchSnap = { ...m };
+  const matchKey = _stableMatchId(tid, matchSnap);
+  _cloudSyncQueue?.clearPendingFinalize(matchKey);
+  const resetCloud = async () => {
+    try { await window.api.supabaseRemoveFromCourt(tid, matchSnap); } catch(e) { console.warn('Supabase cleanup:', e); }
+    if (tournament && tournament.id === tid) {
+      prepareRankingsForSync();
+      window.api.supabaseUpsertTournament(tid, tournament.name, tournament);
+    }
+  };
+  if (_cloudSyncQueue) _cloudSyncQueue.enqueueMatchOp(matchKey, resetCloud);
+  else resetCloud();
 }
 
 // reverseResultInDraws extraida pra src/js/modules/bracket-mutators.js (issue #14.L)
