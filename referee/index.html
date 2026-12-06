@@ -239,6 +239,10 @@
         <span id="ref-last-update" style="font-size:11px;color:#64748B">Atualizando...</span>
         <button onclick="refreshMatches()" style="padding:6px 12px;font-size:12px;border-radius:8px;border:none;background:#1E40AF;color:#fff;cursor:pointer;display:flex;align-items:center;gap:4px"><span id="ref-refresh-icon">&#10227;</span> Atualizar</button>
       </div>
+      <div id="ref-pending-bar" style="display:none;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;background:#78350F;border-bottom:1px solid #F59E0B;color:#FEF3C7;font-size:12px">
+        <span id="ref-pending-text">Resultados salvos neste aparelho aguardando internet...</span>
+        <button type="button" id="ref-pending-btn" onclick="flushPendingFinals(true)" style="padding:6px 10px;border-radius:8px;border:none;background:#F59E0B;color:#111827;font-weight:700;font-size:12px;cursor:pointer;white-space:nowrap">Enviar agora</button>
+      </div>
       <div id="ref-jogos-content">
         <div class="empty"><div style="font-size:48px">&#9203;</div><p>Nenhum jogo em quadra.<br>Aguarde o organizador.</p></div>
       </div>
@@ -478,19 +482,25 @@
             const response = await fetch(input, Object.assign({}, init, { signal: controller.signal }));
             clearTimeout(timeoutId);
             if (response.status === 401 || response.status === 403) return response;
-            if (response.status >= 500 || response.status === 429) {
+            const ct = String(response.headers?.get?.('content-type') || '').toLowerCase();
+            const isServerOrHtmlErr = response.status >= 500 || response.status === 429 || ct.includes('text/html');
+            if (isServerOrHtmlErr) {
               if (attempt < retries) {
-                const delay = Math.min(1000 * Math.pow(2, attempt), 10000);
-                await new Promise(r => setTimeout(r, delay + Math.random() * 500));
+                const delay = Math.min(1000 * Math.pow(2, attempt), 6000);
+                await new Promise(r => setTimeout(r, delay + Math.random() * 400));
                 continue;
               }
+              // Na ultima tentativa converte 5xx/521/HTML em TypeError de rede pra
+              // evitar que o auth derrube a sessao e pra diferenciar queda de rede
+              // de erro definitivo do jogo.
+              throw new TypeError('Servidor temporariamente indisponivel (HTTP ' + response.status + ')');
             }
             return response;
           } catch (err) {
             clearTimeout(timeoutId);
             lastError = err;
             if (attempt < retries && err && err.name !== 'AbortError') {
-              const delay = Math.min(1000 * Math.pow(2, attempt), 10000);
+              const delay = Math.min(1000 * Math.pow(2, attempt), 6000);
               await new Promise(r => setTimeout(r, delay));
               continue;
             }
@@ -505,9 +515,130 @@
     const IS_BETA=location.pathname.includes('-beta');
     const DB_SCHEMA=IS_BETA?'staging':'public';
     const sb=window.supabase?window.supabase.createClient(SUPABASE_URL,SUPABASE_ANON_KEY,{db:{schema:DB_SCHEMA},
-      global:{fetch:createResilientFetch(2,15000)},
+      global:{fetch:createResilientFetch(1,8000)},
       auth:{storage:localStorage,persistSession:true,autoRefreshToken:true,detectSessionInUrl:true}
     }):null;
+
+    // === RESILIENCIA OFFLINE (backup do placar + fila de finalizacoes) ===
+    const PENDING_FINALS_KEY='fabd_ref_pending_finals_v1';
+    let _scoreNeedsSync=false;
+    let _flushingFinals=false;
+    let _confirmSaving=false;
+
+    function _refIsNetworkError(err){
+      if(!err)return false;
+      if(err.name==='AbortError'||err.name==='TimeoutError')return true;
+      const msg=String(err.message||err).toLowerCase();
+      return msg.includes('fetch')||msg.includes('network')||msg.includes('timeout')||msg.includes('aborted')
+        ||msg.includes('indisponivel')||msg.includes('cloudflare')||msg.includes('<!doctype')||msg.includes('<html')
+        ||msg.includes('http 5')||msg.includes('429')||msg.includes('offline');
+    }
+
+    function _scoreProgressOf(s){
+      if(!s)return 0;
+      const s1=(s.setsP1||[]).reduce((a,b)=>a+(Number(b)||0),0);
+      const s2=(s.setsP2||[]).reduce((a,b)=>a+(Number(b)||0),0);
+      const sw=(Number(s.setsWonP1)||0)+(Number(s.setsWonP2)||0);
+      const r=Array.isArray(s.rallies)?s.rallies.reduce((a,g)=>a+(g?.pts?.length||0),0):0;
+      return sw*1000+s1+s2+(Number(s.p1)||0)+(Number(s.p2)||0)+r;
+    }
+
+    function _loadPendingFinals(){
+      try{
+        const raw=localStorage.getItem(PENDING_FINALS_KEY);
+        const obj=raw?JSON.parse(raw):{};
+        return (obj&&typeof obj==='object'&&!Array.isArray(obj))?obj:{};
+      }catch(_e){return {};}
+    }
+
+    function _savePendingFinals(map){
+      try{localStorage.setItem(PENDING_FINALS_KEY,JSON.stringify(map||{}));}catch(_e){}
+    }
+
+    function _renderPendingFinalsBar(){
+      const bar=document.getElementById('ref-pending-bar');
+      const txt=document.getElementById('ref-pending-text');
+      if(!bar||!txt)return;
+      const items=Object.values(_loadPendingFinals());
+      if(!items.length){bar.style.display='none';return;}
+      bar.style.display='flex';
+      txt.textContent=items.length===1
+        ?'1 resultado salvo neste aparelho aguardando internet ('+(items[0].label||items[0].matchId)+')'
+        :items.length+' resultados salvos neste aparelho aguardando internet';
+    }
+
+    function _queuePendingFinal(item){
+      if(!item||!item.matchId)return;
+      const map=_loadPendingFinals();
+      map[item.matchId]=item;
+      _savePendingFinals(map);
+      try{localStorage.removeItem('fabd_score_backup_'+item.matchId);}catch(_e){}
+      _renderPendingFinalsBar();
+    }
+
+    let _flushingPromise=null;
+    async function flushPendingFinals(manual){
+      if(!sb)return {sent:0,remaining:Object.keys(_loadPendingFinals()).length};
+      if(_flushingFinals){
+        // Se um flush automatico acabou de rodar (ex.: logo ao voltar pra lista offline)
+        // e o usuario clicou "Enviar agora" ou a rede voltou, espera e tenta de novo.
+        if(manual&&_flushingPromise){try{await _flushingPromise;}catch(_e){}}
+        else return {sent:0,remaining:Object.keys(_loadPendingFinals()).length};
+      }
+      const map=_loadPendingFinals();
+      const ids=Object.keys(map);
+      if(!ids.length){_renderPendingFinalsBar();return {sent:0,remaining:0};}
+      _flushingFinals=true;
+      const btn=document.getElementById('ref-pending-btn');
+      if(btn&&manual){btn.disabled=true;btn.textContent='Enviando...';}
+      let sent=0;
+      const work=(async()=>{
+      try{
+        for(const id of ids){
+          const item=map[id];
+          if(!item)continue;
+          try{
+            const r1=await sb.from('live_scores').upsert(item.scoreRow,{onConflict:'match_id'}).select('match_id');
+            if(r1.error){
+              if(_refIsNetworkError(r1.error))continue;
+              console.warn('[Referee] flushPendingFinals live_scores erro permanente:',r1.error.message);
+              continue;
+            }
+            const r2=await sb.from('live_matches').update({status:'Finalizada',umpire:item.umpireName||''}).eq('id',id);
+            if(r2.error&&_refIsNetworkError(r2.error))continue;
+            delete map[id];
+            _savePendingFinals(map);
+            try{localStorage.removeItem('fabd_score_backup_'+id);}catch(_e){}
+            sent++;
+          }catch(e){
+            if(!_refIsNetworkError(e))console.warn('[Referee] flushPendingFinals erro:',e?.message||e);
+          }
+        }
+        _renderPendingFinalsBar();
+        if(sent>0){
+          if(typeof loadMatches==='function'&&document.getElementById('page-matches')?.style.display!=='none')loadMatches();
+          if(manual)alert(sent===1?'1 resultado pendente enviado com sucesso!':sent+' resultados pendentes enviados com sucesso!');
+        }else if(manual&&Object.keys(map).length){
+          alert('Ainda sem conexão com o servidor. Os resultados continuam salvos neste aparelho.');
+        }
+        return {sent,remaining:Object.keys(map).length};
+      }finally{
+        _flushingFinals=false;
+        _flushingPromise=null;
+        if(btn){btn.disabled=false;btn.textContent='Enviar agora';}
+      }
+      })();
+      _flushingPromise=work;
+      return await work;
+    }
+
+    window.addEventListener('online',()=>{
+      flushPendingFinals(false);
+      if(currentMatch&&!isReadOnly&&_scoreNeedsSync)syncScore();
+    });
+    setInterval(()=>{
+      if(Object.keys(_loadPendingFinals()).length)flushPendingFinals(false);
+    },10000);
     // Flag pra distinguir SIGNED_OUT intencional (botao Sair) de automatico (refresh
     // falhou por rede). Se nao foi intencional, IGNORAR — manter usuario logado.
     let _intentionalLogout=false;
@@ -1059,6 +1190,8 @@
       const p=document.getElementById('page-matches');
       p.style.display='flex';
       document.getElementById('user-name').textContent=currentUser.name;
+      _renderPendingFinalsBar();
+      flushPendingFinals(false);
       loadMatches();
       if(pollInterval)clearInterval(pollInterval);
       // Polling como fallback (30s em vez de 5s — Realtime cuida do tempo real)
@@ -1286,12 +1419,25 @@
           teardownDoublesUI();
         }
 
-        // Carregar score existente
+        // Carregar score existente (e restaurar backup local se estiver a frente do banco)
         const{data:sc}=await sb.from('live_scores').select('*').eq('match_id',matchId).single();
         if(sc){state.set=sc.current_set||1;state.p1=sc.score_p1||0;state.p2=sc.score_p2||0;state.setsP1=sc.sets_p1||[];state.setsP2=sc.sets_p2||[];state.setsWonP1=sc.sets_won_p1||0;state.setsWonP2=sc.sets_won_p2||0;
           state.rallies=Array.isArray(sc.rallies)?sc.rallies:[];
           if(isDoubles&&(state.p1>0||state.p2>0))canSwapInner=false;
         }
+        let _restoredFromLocalBackup=false;
+        try{
+          const rawBk=localStorage.getItem('fabd_score_backup_'+matchId);
+          if(rawBk){
+            const bk=JSON.parse(rawBk);
+            if(bk&&typeof bk==='object'&&_scoreProgressOf(bk)>_scoreProgressOf(state)){
+              state={...state,...bk,setsP1:bk.setsP1||[],setsP2:bk.setsP2||[],rallies:Array.isArray(bk.rallies)?bk.rallies:[],history:Array.isArray(bk.history)?bk.history:[]};
+              _restoredFromLocalBackup=true;
+              if(isDoubles&&(state.p1>0||state.p2>0))canSwapInner=false;
+              console.log('[Referee] Placar restaurado do backup local (mais recente que o banco)');
+            }
+          }
+        }catch(_e){}
 
         // v4.36 P0: lock atômico via RPC claim_match (substitui check client-side
         // sujeito a race entre 2 árbitros). RPC valida auth, status do árbitro,
@@ -1338,15 +1484,18 @@
         hideAll();document.getElementById('page-scorer').style.display='flex';
         if(pollInterval)clearInterval(pollInterval);
         // Heartbeat: re-claim a cada 30s (RPC mantém lock ativo, libera após 5min sem heartbeat)
+        // Tambem reenvia o placar se o ultimo ponto falhou offline.
         pollInterval=setInterval(async()=>{
           if(!isReadOnly&&currentMatch&&currentUser?.name){
             try{await sb.rpc('claim_match',{p_match_id:currentMatch.id,p_lock_seconds:300});}catch(e){}
+            if(_scoreNeedsSync)syncScore();
           }
         },30000);
         lockLandscape();
         enterFullscreen();
         updateDisplay();
         updateReadOnlyUI();
+        if(_restoredFromLocalBackup&&!isReadOnly){_scoreNeedsSync=true;syncScore();}
       }catch(e){console.error(e);if(pollInterval){clearInterval(pollInterval);pollInterval=null;}alert('Erro');}
     }
 
@@ -1808,9 +1957,12 @@
         if(!data||data.length===0){
           throw new Error('Placar nao persistiu (RLS bloqueou ou arbitro nao autorizado). Verifique seu status.');
         }
+        _scoreNeedsSync=false;
         document.getElementById('sync-status').style.background='#10B981';
+        try{localStorage.removeItem('fabd_score_backup_'+currentMatch.id);}catch(_le){}
       }catch(e){
         console.error('[Referee] Sync error:',e?.message||e);
+        _scoreNeedsSync=true;
         document.getElementById('sync-status').style.background='#EF4444';
         try{localStorage.setItem('fabd_score_backup_'+currentMatch.id,JSON.stringify(state));}catch(le){}
       }
@@ -1826,17 +1978,49 @@
     function closeModal(){document.getElementById('modal-confirm').classList.remove('active');}
 
     async function confirmResult(){
+      if(_confirmSaving||!currentMatch||!sb)return;
       const m=document.getElementById('modal-confirm');
       const winner=parseInt(m.dataset.winner),finalScore=m.dataset.score;
+      const scoreRow={
+        match_id:currentMatch.id,tournament_id:currentMatch.tournament_id,federation_id:currentMatch.federation_id,
+        current_set:state.set,score_p1:state.p1,score_p2:state.p2,
+        sets_p1:state.setsP1,sets_p2:state.setsP2,sets_won_p1:state.setsWonP1,sets_won_p2:state.setsWonP2,
+        rallies:state.rallies||[],winner,final_score:finalScore,umpire_name:currentUser?.name||'',
+        updated_at:new Date().toISOString()
+      };
+      const label=(currentMatch.court?currentMatch.court+' · ':'')+firstTwoNames(currentMatch.player1)+' × '+firstTwoNames(currentMatch.player2)+' ('+finalScore+')';
+      const saveOfflineAndExit=()=>{
+        _queuePendingFinal({matchId:currentMatch.id,tournamentId:currentMatch.tournament_id,federationId:currentMatch.federation_id,scoreRow,umpireName:currentUser?.name||'',label,savedAt:Date.now()});
+        closeModal();
+        alert('Sem conexão no momento.\n\nO resultado ('+finalScore+') foi salvo neste aparelho e será enviado automaticamente quando a internet voltar.');
+        doExitScorer();
+      };
+      _confirmSaving=true;
       try{
-        // Verificar se o jogo ainda esta Em Quadra antes de finalizar
-        const {data:matchCheck}=await sb.from('live_matches').select('status').eq('id',currentMatch.id).single();
-        if(!matchCheck||matchCheck.status!=='Em Quadra'){alert('Este jogo nao esta mais em quadra. Saindo do placar.');closeModal();doExitScorer();return;}
-        const r1=await sb.from('live_scores').upsert({match_id:currentMatch.id,tournament_id:currentMatch.tournament_id,federation_id:currentMatch.federation_id,current_set:state.set,score_p1:state.p1,score_p2:state.p2,sets_p1:state.setsP1,sets_p2:state.setsP2,sets_won_p1:state.setsWonP1,sets_won_p2:state.setsWonP2,rallies:state.rallies||[],winner,final_score:finalScore,umpire_name:currentUser?.name||'',updated_at:new Date().toISOString()},{onConflict:'match_id'});
+        // Verificar se o jogo ainda esta Em Quadra — SOMENTE se o servidor respondeu sem erro de rede.
+        const {data:matchCheck,error:matchCheckErr}=await sb.from('live_matches').select('status').eq('id',currentMatch.id).single();
+        if(matchCheckErr){
+          if(_refIsNetworkError(matchCheckErr)){saveOfflineAndExit();return;}
+          if(matchCheckErr.code==='PGRST116'){alert('Este jogo nao esta mais em quadra. Saindo do placar.');closeModal();doExitScorer();return;}
+        }else if(!matchCheck||matchCheck.status!=='Em Quadra'){
+          alert('Este jogo nao esta mais em quadra. Saindo do placar.');closeModal();doExitScorer();return;
+        }
+        const r1=await sb.from('live_scores').upsert(scoreRow,{onConflict:'match_id'}).select('match_id');
+        if(r1.error){
+          if(_refIsNetworkError(r1.error)){saveOfflineAndExit();return;}
+          alert('Erro ao finalizar: '+r1.error.message);return;
+        }
         const r2=await sb.from('live_matches').update({status:'Finalizada',umpire:currentUser?.name||''}).eq('id',currentMatch.id);
-        if(r1.error||r2.error){alert('Erro ao finalizar: '+(r1.error?.message||r2.error?.message));return;}
+        if(r2.error){
+          if(_refIsNetworkError(r2.error)){saveOfflineAndExit();return;}
+          alert('Erro ao finalizar: '+r2.error.message);return;
+        }
+        try{localStorage.removeItem('fabd_score_backup_'+currentMatch.id);}catch(_e){}
         closeModal();alert('Placar registrado!');doExitScorer();
-      }catch(e){alert('Erro: '+e.message);}
+      }catch(e){
+        if(_refIsNetworkError(e)){saveOfflineAndExit();return;}
+        alert('Erro: '+e.message);
+      }finally{_confirmSaving=false;}
     }
 
     // === ENCERRAR JOGO SEM FECHAR OS GAMES (W.O. / desistência / desqualificação / ambos ausentes) ===
@@ -1978,19 +2162,48 @@
       if(isReadOnly){alert('Modo visualização: só o árbitro do jogo pode encerrar.');closeEndModal();return;}
       if(!endKind||(endKind!=='semjogo'&&!endWho))return;
       const r=buildEndResult(endKind,endWho);
+      const scoreRow={
+        match_id:currentMatch.id,tournament_id:currentMatch.tournament_id,federation_id:currentMatch.federation_id,
+        current_set:r.current_set,score_p1:r.score_p1,score_p2:r.score_p2,
+        sets_p1:r.sets_p1,sets_p2:r.sets_p2,sets_won_p1:r.sets_won_p1,sets_won_p2:r.sets_won_p2,
+        rallies:state.rallies||[],winner:r.winner,final_score:r.final_score,umpire_name:currentUser?.name||'',
+        updated_at:new Date().toISOString()
+      };
+      const label=(currentMatch.court?currentMatch.court+' · ':'')+firstTwoNames(currentMatch.player1)+' × '+firstTwoNames(currentMatch.player2)+' ('+r.final_score+')';
+      const saveOfflineAndExit=()=>{
+        _queuePendingFinal({matchId:currentMatch.id,tournamentId:currentMatch.tournament_id,federationId:currentMatch.federation_id,scoreRow,umpireName:currentUser?.name||'',label,savedAt:Date.now()});
+        closeEndModal();
+        alert('Sem conexão no momento.\n\nO resultado ('+r.final_score+') foi salvo neste aparelho e será enviado automaticamente quando a internet voltar.');
+        doExitScorer();
+      };
       const btn=document.getElementById('end-confirm-btn');
       endSaving=true;btn.disabled=true;btn.textContent='Salvando...';
       try{
-        const {data:matchCheck}=await sb.from('live_matches').select('status').eq('id',currentMatch.id).single();
-        if(!matchCheck||matchCheck.status!=='Em Quadra'){alert('Este jogo nao esta mais em quadra. Saindo do placar.');closeEndModal();doExitScorer();return;}
+        const {data:matchCheck,error:matchCheckErr}=await sb.from('live_matches').select('status').eq('id',currentMatch.id).single();
+        if(matchCheckErr){
+          if(_refIsNetworkError(matchCheckErr)){saveOfflineAndExit();return;}
+          if(matchCheckErr.code==='PGRST116'){alert('Este jogo nao esta mais em quadra. Saindo do placar.');closeEndModal();doExitScorer();return;}
+        }else if(!matchCheck||matchCheck.status!=='Em Quadra'){
+          alert('Este jogo nao esta mais em quadra. Saindo do placar.');closeEndModal();doExitScorer();return;
+        }
         // .select: sem linha de volta = RLS barrou em silêncio (igual ao syncScore)
-        const r1=await sb.from('live_scores').upsert({match_id:currentMatch.id,tournament_id:currentMatch.tournament_id,federation_id:currentMatch.federation_id,current_set:r.current_set,score_p1:r.score_p1,score_p2:r.score_p2,sets_p1:r.sets_p1,sets_p2:r.sets_p2,sets_won_p1:r.sets_won_p1,sets_won_p2:r.sets_won_p2,rallies:state.rallies||[],winner:r.winner,final_score:r.final_score,umpire_name:currentUser?.name||'',updated_at:new Date().toISOString()},{onConflict:'match_id'}).select('match_id');
-        if(r1.error){alert('Erro ao finalizar: '+r1.error.message);return;}
+        const r1=await sb.from('live_scores').upsert(scoreRow,{onConflict:'match_id'}).select('match_id');
+        if(r1.error){
+          if(_refIsNetworkError(r1.error)){saveOfflineAndExit();return;}
+          alert('Erro ao finalizar: '+r1.error.message);return;
+        }
         if(!r1.data?.length){alert('Erro ao finalizar: o resultado não foi salvo. Verifique se seu cadastro de árbitro está autorizado.');return;}
         const r2=await sb.from('live_matches').update({status:'Finalizada',umpire:currentUser?.name||''}).eq('id',currentMatch.id);
-        if(r2.error){alert('Erro ao finalizar: '+r2.error.message);return;}
+        if(r2.error){
+          if(_refIsNetworkError(r2.error)){saveOfflineAndExit();return;}
+          alert('Erro ao finalizar: '+r2.error.message);return;
+        }
+        try{localStorage.removeItem('fabd_score_backup_'+currentMatch.id);}catch(_e){}
         closeEndModal();alert('Resultado registrado!');doExitScorer();
-      }catch(e){alert('Erro: '+(e?.message||e));}
+      }catch(e){
+        if(_refIsNetworkError(e)){saveOfflineAndExit();return;}
+        alert('Erro: '+(e?.message||e));
+      }
       finally{endSaving=false;btn.disabled=false;btn.textContent='Confirmar';}
     }
 
@@ -2035,15 +2248,17 @@
 
     async function doExitScorer(){
       resetEndHold();closeEndModal();
-      // v4.36: release_match RPC (idempotente — só limpa se for o dono e jogo não finalizado)
-      if(currentMatch&&!isReadOnly&&sb){
-        try{await sb.rpc('release_match',{p_match_id:currentMatch.id});}catch(e){}
-      }
-      // Cancelar heartbeat + score Realtime do jogo que saiu
+      const releaseId=(currentMatch&&!isReadOnly&&sb)?currentMatch.id:null;
+      // Cancelar heartbeat + score Realtime e voltar pra lista NA HORA (nunca travar offline)
       if(pollInterval){clearInterval(pollInterval);pollInterval=null;}
       if(realtimeScoreChannel){try{sb.removeChannel(realtimeScoreChannel);}catch(e){}realtimeScoreChannel=null;}
       if(realtimeScoreRetry){clearInterval(realtimeScoreRetry);realtimeScoreRetry=null;}
+      _scoreNeedsSync=false;
       hideAll();currentMatch=null;isReadOnly=false;showMatches();exitFullscreen();try{screen.orientation?.unlock?.();}catch(e){}
+      // v4.36: release_match RPC em segundo plano (idempotente — só limpa se for o dono e jogo não finalizado)
+      if(releaseId){
+        Promise.resolve(sb.rpc('release_match',{p_match_id:releaseId})).catch(()=>{});
+      }
     }
     function esc(s){return s?String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'):''}
     // v4.19: popula diagnostico imediatamente (sync) ANTES de checkAuth — assim
